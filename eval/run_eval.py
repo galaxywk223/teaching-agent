@@ -32,7 +32,8 @@ QUESTIONS = [
 
 def main():
     lines = ingest.read_lines(ROOT / "samples" / "软件工程基础.md")
-    chunks = [(title, text) for title, part in ingest.split_chapters(lines) for _, text in ingest.chunk_chapter(part)]
+    chunks = [(title, text)
+              for title, part in ingest.split_chapters(lines, ingest.markdown_heads(lines)) for _, text in ingest.chunk_chapter(part)]
     assert all(any(answer in text for _, text in chunks) for _, answer in QUESTIONS), "有答案不在切片里"
     methods = {"本地字面匹配": llm.LocalEmbeddings()}
     if config.EMBED_MODEL:
