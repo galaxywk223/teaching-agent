@@ -3,7 +3,6 @@ import asyncio
 import json
 import re
 import shutil
-import tempfile
 import threading
 import webbrowser
 from contextlib import asynccontextmanager
@@ -16,12 +15,12 @@ from fastapi.responses import JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from . import config, db, export, ingest, skills, vectors
+from . import config, db, drafts, export, ingest, skills, vectors
 from .agent import Run
 from .llm import AgentError, explain
 from .mcp_server import mcp
 
-MAX_UPLOAD = 100 * 1024 * 1024
+MAX_UPLOAD = 200 * 1024 * 1024
 LOCAL_HOSTS = {"127.0.0.1", "localhost"}
 SAMPLE = config.ROOT / "samples" / "软件工程基础.md"
 mcp_app = mcp.http_app(path="/")
@@ -33,6 +32,8 @@ async def lifespan(app):
     skills.load()
     async with mcp_app.lifespan(app):
         yield
+    for draft in list(drafts.DRAFTS.values()):
+        draft.discard()
     vectors.close()
 
 
@@ -76,30 +77,72 @@ def list_books():
     return books
 
 
-async def store(path, filename):
+async def store(work, *args):
     try:
-        return {"id": await asyncio.to_thread(ingest.add_book, path, filename)}
+        return {"id": await asyncio.to_thread(work, *args)}
     except AgentError:
         raise
     except Exception as exc:
         raise AgentError(explain(exc)) from exc
 
 
-@app.post("/api/books")
-async def upload_book(file: UploadFile):
-    name = Path((file.filename or "").replace("\\", "/")).name
-    if (file.size or 0) > MAX_UPLOAD:
-        raise AgentError("文件超过 100 MB。")
-    with tempfile.TemporaryDirectory() as folder:
-        path = Path(folder) / ("book" + Path(name).suffix.lower())
-        with path.open("wb") as out:
-            await asyncio.to_thread(shutil.copyfileobj, file.file, out)
-        return await store(path, name)
-
-
 @app.post("/api/books/sample")
 async def add_sample():
-    return await store(SAMPLE, SAMPLE.name)
+    lines = ingest.read_lines(SAMPLE)
+    return await store(ingest.add_book, SAMPLE.stem, SAMPLE.name, ingest.split_chapters(lines, ingest.markdown_heads(lines)))
+
+
+@app.post("/api/drafts")
+async def upload_book(file: UploadFile):
+    if (file.size or 0) > MAX_UPLOAD:
+        raise AgentError("文件超过 200 MB。")
+    draft = drafts.Draft(Path((file.filename or "").replace("\\", "/")).name)
+    with draft.path.open("wb") as out:
+        await asyncio.to_thread(shutil.copyfileobj, file.file, out)
+    draft.start(draft.read)
+    return {"id": draft.id}
+
+
+def find_draft(draft_id):
+    return need(drafts.DRAFTS.get(draft_id), "上传的教材")
+
+
+@app.get("/api/drafts/{draft_id}")
+def get_draft(draft_id: str):
+    return find_draft(draft_id).view()
+
+
+@app.post("/api/drafts/{draft_id}/ocr")
+def recognize_draft(draft_id: str):
+    """扫描页还没识别就识别扫描页，否则用 MinerU 重读整本。"""
+    draft = find_draft(draft_id)
+    if draft.status != "ready" or not draft.pdf:
+        raise AgentError("现在不能识别，请稍后再试。")
+    draft.status = "ocr"
+    pages, mode = (draft.missing, "ocr") if draft.missing else (list(draft.pdf.pages), "auto")
+    draft.start(lambda: draft.recognize(pages, mode))
+    return {"ok": True}
+
+
+class DraftChapter(BaseModel):
+    title: str = Field(min_length=1, max_length=80)
+    parts: list[int] = Field(min_length=1)
+
+
+class DraftSave(BaseModel):
+    title: str = Field(min_length=1, max_length=80)
+    chapters: list[DraftChapter] = Field(min_length=1)
+
+
+@app.post("/api/drafts/{draft_id}/save")
+async def save_draft(draft_id: str, body: DraftSave):
+    return await store(find_draft(draft_id).save, body.title.strip(), [(c.title.strip(), c.parts) for c in body.chapters])
+
+
+@app.delete("/api/drafts/{draft_id}")
+def discard_draft(draft_id: str):
+    find_draft(draft_id).discard()
+    return {"ok": True}
 
 
 @app.delete("/api/books/{book_id}")

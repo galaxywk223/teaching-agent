@@ -1,12 +1,13 @@
 import io
 import json
+import time
 
 import pytest
 from docx import Document
 from fastapi.testclient import TestClient
 from langchain_core.messages import AIMessage, AIMessageChunk
 
-from app import agent, export, ingest, llm, main
+from app import agent, db, export, ingest, llm, main, ocr
 from app.agent import Sources, normalize, question_batch
 
 
@@ -72,13 +73,104 @@ def test_sample_chapters(book):
 def test_chapters_skip_toc_and_page_headers():
     lines = [(1, "第一章 绪论 ........ 1"), (1, "第二章 方法 5"), (2, "第一章 绪论"), (2, "内容" * 40), (2, "更多" * 40),
              (3, "第一章 绪论"), (4, "第二章 方法"), (4, "内容" * 40)]
-    assert [t for t, _ in ingest.split_chapters(lines)][-2:] == ["第一章 绪论", "第二章 方法"]
+    assert [t for t, _ in ingest.split_chapters(lines, [])][-2:] == ["第一章 绪论", "第二章 方法"]
 
 
-def test_pdf_code_comments_are_not_chapters():
-    lines = [(1, "# 安装"), (1, "文字"), (2, "# 启动"), (2, "文字")]
-    assert [t for t, _ in ingest.split_chapters(lines, has_headings=False)] == ["全文"]
-    assert len(ingest.split_chapters(lines)) == 2
+def chapters_of(heads):
+    """按 (级别, 标题) 造一本每节都有正文的教材，返回识别出的章节。"""
+    lines, marks = [], []
+    for level, title in heads:
+        marks.append((len(lines), level, title))
+        lines += [(1, title), (1, "正文内容" * 20)]
+    return [t for t, _ in ingest.split_chapters(lines, marks)]
+
+
+def test_chapters_from_heading_levels():
+    # 编号连续的标题级别不一致时，仍按编号分章；小节里的 1、2 不算章。
+    assert chapters_of([(1, "1、概述"), (2, "1.1、概念"), (3, "1. 只读层"), (3, "2. 可写层"), (2, "2、命令"), (2, "2.1 镜像"),
+                        (1, "3、卷")]) == ["1、概述", "2、命令", "3、卷"]
+    # 上级标题没有编号时，不被下级的编号带偏。
+    assert chapters_of([(1, "甲篇"), (2, "1. 子节"), (2, "2. 子节"), (1, "乙篇"), (2, "1. 子节")]) == ["甲篇", "乙篇"]
+    assert chapters_of([(1, "书名"), (2, "一、绪论"), (2, "二、方法")]) == ["书名", "一、绪论", "二、方法"]
+
+
+def test_title_only_section_joins_next():
+    lines = [(1, "书名"), (1, "一、绪论"), (1, "正文内容" * 20), (2, "二、方法"), (2, "正文内容" * 20)]
+    heads = [(0, 1, "书名"), (1, 2, "一、绪论"), (3, 2, "二、方法")]
+    assert [t for t, _ in ingest.split_chapters(lines, heads)] == ["一、绪论", "二、方法"]
+
+
+def test_chinese_numbers():
+    assert [ingest.number(x) for x in ("一", "九", "十", "十二", "二十", "二十三", "7")] == [1, 9, 10, 12, 20, 23, 7]
+
+
+def make_pdf(pages):
+    """每页一段英文大字标题和正文；内容为 None 的页只放一张图片，相当于扫描页。"""
+    objects, kids = [b"<</Type/Catalog/Pages 2 0 R>>", b"", b"<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>",
+                     b"<</Type/XObject/Subtype/Image/Width 1/Height 1/ColorSpace/DeviceGray/BitsPerComponent 8/Length 1>>stream\nA\nendstream"], []
+    for title in pages:
+        draw = b"q 500 0 0 700 50 50 cm /I Do Q" if title is None else (
+            f"BT /F 24 Tf 50 700 Td ({title}) Tj /F 10 Tf 0 -40 Td (" + "plain body text " * 5 + ") Tj ET").encode()
+        objects.append(b"<</Length %d>>stream\n%s\nendstream" % (len(draw), draw))
+        objects.append(b"<</Type/Page/Parent 2 0 R/MediaBox[0 0 600 800]/Contents %d 0 R/Resources<</Font<</F 3 0 R>>/XObject<</I 4 0 R>>>>>>" % len(objects))
+        kids.append(b"%d 0 R" % len(objects))
+    objects[1] = b"<</Type/Pages/Kids[%s]/Count %d>>" % (b" ".join(kids), len(kids))
+    out, offsets = b"%PDF-1.4\n", []
+    for n, body in enumerate(objects, 1):
+        offsets.append(len(out))
+        out += b"%d 0 obj\n%s\nendobj\n" % (n, body)
+    xref = len(out)
+    out += b"xref\n0 %d\n0000000000 65535 f \n" % (len(objects) + 1) + b"".join(b"%010d 00000 n \n" % o for o in offsets)
+    return out + b"trailer<</Size %d/Root 1 0 R>>\nstartxref\n%d\n%%%%EOF" % (len(objects) + 1, xref)
+
+
+def upload(client, name, content):
+    draft = client.post("/api/drafts", files={"file": (name, content)}).raise_for_status().json()["id"]
+    for _ in range(100):
+        view = client.get(f"/api/drafts/{draft}").json()
+        if view["status"] in ("ready", "failed"):
+            return view
+        time.sleep(0.05)
+    raise AssertionError(view)
+
+
+def test_pdf_chapters_by_font_size_and_review(client, monkeypatch):
+    monkeypatch.setattr(ocr, "installed", lambda: False)
+    view = upload(client, "book.pdf", make_pdf(["1. Alpha", "2. Beta", "3. Gamma", "4. Delta", None]))
+    assert [(c["title"], c["page"]) for c in view["chapters"]] == [("1. Alpha", 1), ("2. Beta", 2), ("3. Gamma", 3), ("4. Delta", 4)]
+    assert view["missing"] == 1
+    url = f"/api/drafts/{view['id']}"
+    for parts in ([[0], [0]], [[9]]):
+        assert client.post(url + "/save", json={"title": "书", "chapters": [{"title": "甲", "parts": p} for p in parts]}).status_code == 400
+    # 合并前两章、跳过第三章
+    saved = client.post(url + "/save", json={"title": "书", "chapters": [{"title": "甲", "parts": [0, 1]}, {"title": "丁", "parts": [3]}]})
+    book_id = saved.raise_for_status().json()["id"]
+    book = next(b for b in client.get("/api/books").json() if b["id"] == book_id)
+    assert book["title"] == "书" and [c["title"] for c in book["chapters"]] == ["甲", "丁"]
+    text = " ".join(r["text"] for r in db.rows("SELECT text FROM chunks WHERE book_id = ?", (book_id,)))
+    assert "Beta" in text and "Gamma" not in text
+    assert client.get(url).status_code == 404
+
+
+def test_scanned_pages_are_recognized(client, monkeypatch):
+    def recognize(pdf, pages, mode, cancelled, progress):
+        assert (pages, mode) == ([1, 2], "ocr")
+        return {1: [{"type": "paragraph_title", "text": "1、导数", "height": 0.03}, {"type": "paragraph_title", "text": "小结", "height": 0.03},
+                    {"type": "equation", "text": "y=x^2", "height": 0.02}, {"type": "text", "text": "正文内容" * 20, "height": 0.1}],
+                2: [{"type": "paragraph_title", "text": "2、积分", "height": 0.03}, {"type": "text", "text": "正文内容" * 20, "height": 0.1}]}
+    monkeypatch.setattr(ocr, "installed", lambda: True)
+    monkeypatch.setattr(ocr, "recognize", recognize)
+    view = upload(client, "scan.pdf", make_pdf([None, None]))
+    assert [(c["title"], c["page"]) for c in view["chapters"]] == [("1、导数", 1), ("2、积分", 2)] and view["missing"] == 0
+    assert "$$ y=x^2 $$" in view["chapters"][0]["start"]
+
+
+def test_scanned_book_without_mineru(client, monkeypatch):
+    monkeypatch.setattr(ocr, "installed", lambda: False)
+    view = upload(client, "scan.pdf", make_pdf([None]))
+    assert view["status"] == "ready" and not view["chapters"] and view["missing"] == 1
+    client.delete(f"/api/drafts/{view['id']}").raise_for_status()
+    assert client.get(f"/api/drafts/{view['id']}").status_code == 404
 
 
 def test_answer_uses_tools_and_cleans_citations(client, book, fake):
@@ -129,8 +221,10 @@ def test_other_sites_are_rejected(client):
 
 
 def test_bad_uploads(client):
-    for name, content in (("a.exe", b"x"), ("a.pdf", b"not a pdf"), ("a.txt", b"short")):
-        assert client.post("/api/books", files={"file": (name, content)}).status_code == 400
+    assert client.post("/api/drafts", files={"file": ("a.exe", b"x")}).status_code == 400
+    for name, content in (("a.pdf", b"not a pdf"), ("a.txt", b"short")):
+        view = upload(client, name, content)
+        assert view["status"] == "failed" and view["error"]
 
 
 @pytest.mark.parametrize("kind,change", [("single", {"answer": "AB"}), ("multi", {"answer": "A"}), ("judge", {"answer": "对"}),
@@ -156,5 +250,6 @@ def test_word_table_and_code():
 
 def test_bold_next_to_chinese_text():
     assert normalize("**瀑布模型：**把开发") == "**瀑布模型：** 把开发"
+    assert normalize("```\ncode\n```[1, 2]\n后文") == "```\ncode\n```\n\n[1][2]\n后文"
     assert normalize("**甲**和**乙**") == "**甲**和**乙**"
     assert normalize("```\na**(b)**c\n```") == "```\na**(b)**c\n```"

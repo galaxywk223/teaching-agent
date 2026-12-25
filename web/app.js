@@ -116,14 +116,131 @@ async function addBook(path, options, name, button) {
   button.disabled = $('upload').disabled = false;
 }
 $('upload').onclick = () => $('file').click();
-$('file').onchange = () => {
+$('file').onchange = async () => {
   const file = $('file').files[0];
   if (!file) return;
   const body = new FormData();
   body.append('file', file);
   $('file').value = '';
-  addBook('/api/books', { method: 'POST', body }, file.name, $('upload'));
+  $('upload').disabled = true;
+  note(`正在上传「${file.name}」…`);
+  try {
+    const { id } = await (await api('/api/drafts', { method: 'POST', body })).json();
+    note('');
+    openDraft(id);
+  } catch (error) { note(error.message, true); }
+  $('upload').disabled = false;
 };
+
+/* 上传后核对章节：改名、并入上一章、跳过，确认后才入库 */
+const json = (method, data) => ({ method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(data) });
+let draft = null;
+function openDraft(id) {
+  draft = { id, rows: null };
+  renderDraft({ status: 'reading', done: 0, total: 0, title: '' });
+  $('draft').showModal();
+  watchDraft();
+}
+async function watchDraft() {
+  const mine = draft;
+  try {
+    for (;;) {
+      const view = await get(`/api/drafts/${mine.id}`);
+      if (draft !== mine) return;
+      if (view.status === 'ready') draft.rows = view.chapters.map((c, i) => ({ ...c, parts: [i], skip: false }));
+      renderDraft(view);
+      if (view.status === 'ready' || view.status === 'failed') return;
+      await new Promise(done => setTimeout(done, 700));
+    }
+  } catch (error) {
+    if (draft === mine) renderDraft({ status: 'failed', error: error.message, title: '' });
+  }
+}
+function closeDraft() {
+  if (!draft) return;
+  api(`/api/drafts/${draft.id}`, { method: 'DELETE' }).catch(() => {});
+  draft = null;
+  $('draft').close();
+}
+async function recognize() {
+  try {
+    await api(`/api/drafts/${draft.id}/ocr`, { method: 'POST' });
+    watchDraft();
+  } catch (error) { draftError(error.message); }
+}
+function draftError(text) {
+  const box = $('draft').querySelector('.draft-error');
+  box.textContent = text;
+  box.hidden = !text;
+}
+function renderDraft(view) {
+  const working = view.status === 'reading' || view.status === 'ocr';
+  const button = (label, onclick, className = 'plain') => el('button', { type: 'button', className, onclick }, label);
+  const body = el('div', { className: 'draft-body' });
+  const foot = el('footer', {}, button('取消', closeDraft));
+  const error = el('p', { className: 'draft-error', role: 'alert', textContent: view.error ?? '', hidden: !view.error });
+  if (working) {
+    const known = view.total > 0;
+    const bar = el('progress', { max: view.total || 1, ariaLabel: '进度' });
+    if (known && view.done) bar.value = view.done;
+    body.append(el('p', { textContent: view.status === 'ocr' ? '正在用本机的 MinerU 识别，首次加载模型需要十几秒。' : '正在读取教材。' }), bar,
+      el('p', { className: 'soft', textContent: known ? `已完成 ${view.done} / ${view.total} 页` : '' }));
+  } else if (view.status === 'ready') {
+    if (view.missing) body.append(el('div', { className: 'draft-tip' },
+      el('p', { textContent: `有 ${view.missing} 页是扫描图片，${view.ocr_ready ? '还没有识别。' : '需要先安装 MinerU 才能识别。在项目目录运行下面的命令，装好后回到这里点「识别扫描页」：'}` }),
+      view.ocr_ready ? null : el('code', { textContent: view.ocr_command }),
+      button('识别扫描页', recognize)));
+    if (view.chapters.length) {
+      const title = el('input', { type: 'text', value: draft.title ?? view.title, maxLength: 80, id: 'draft-title' });
+      title.oninput = () => { draft.title = title.value; };
+      const list = el('ol', { className: 'draft-list' });
+      body.append(el('label', { className: 'draft-name' }, '教材名称', title),
+        el('p', { className: 'soft', textContent: '核对章节：可以改名，也可以把分错的并入上一章，或跳过不需要的内容。' }), list);
+      drawRows(list);
+      foot.append(button('入库', event => saveDraft(event.currentTarget, title), 'send'));
+      if (view.pdf_pages && view.ocr_ready && !view.missing && !view.fine) foot.firstChild.after(button('公式或表格乱码？用 MinerU 重读', recognize));
+    }
+  }
+  const heads = { reading: '正在读取', ocr: '正在识别', ready: view.chapters?.length ? `识别出 ${view.chapters.length} 章` : '这是扫描版教材', failed: '没有读取成功' };
+  $('draft').replaceChildren(el('h2', { id: 'draft-head', textContent: heads[view.status] }), body, error, foot);
+}
+function drawRows(list) {
+  const { rows } = draft;
+  list.replaceChildren(...rows.map((row, i) => {
+    const name = el('input', { type: 'text', value: row.title, maxLength: 80, ariaLabel: `第 ${i + 1} 项标题`, disabled: row.skip });
+    name.oninput = () => { row.title = name.value; };
+    const merge = el('button', { type: 'button', className: 'plain', disabled: !i || row.skip || rows[i - 1].skip, onclick: () => {
+      rows[i - 1].parts.push(...row.parts);
+      rows[i - 1].chars += row.chars;
+      rows.splice(i, 1);
+      drawRows(list);
+    } }, '并入上一章');
+    const skip = el('button', { type: 'button', className: 'plain', onclick: () => { row.skip = !row.skip; drawRows(list); } }, row.skip ? '恢复' : '跳过');
+    return el('li', { className: row.skip ? 'skipped' : '' }, name, merge, skip,
+      el('small', { textContent: [row.page && `第 ${row.page} 页起`, `${row.chars} 字`, row.start].filter(Boolean).join('　') }));
+  }));
+}
+async function saveDraft(button, title) {
+  const chapters = draft.rows.filter(r => !r.skip).map(r => ({ title: r.title.trim(), parts: r.parts }));
+  if (!title.value.trim() || chapters.some(c => !c.title)) return draftError('教材名称和章节标题不能为空。');
+  if (!chapters.length) return draftError('至少保留一章。');
+  const buttons = $('draft').querySelectorAll('button');
+  buttons.forEach(b => { b.disabled = true; });
+  button.textContent = '正在入库…';
+  draftError('');
+  try {
+    const { id } = await (await api(`/api/drafts/${draft.id}/save`, json('POST', { title: title.value.trim(), chapters }))).json();
+    draft = null;
+    $('draft').close();
+    await loadBooks(id);
+  } catch (error) {
+    draftError(error.message);
+    button.textContent = '入库';
+    buttons.forEach(b => { b.disabled = false; });
+    drawRows($('draft').querySelector('.draft-list'));
+  }
+}
+$('draft').oncancel = event => { event.preventDefault(); if (!$('draft').querySelector('footer button').disabled) closeDraft(); };
 
 /* 历史记录 */
 async function loadHistory() {
@@ -312,7 +429,7 @@ function openCite(num) {
   const close = el('button', { type: 'button', ariaLabel: '关闭出处', onclick: () => openCite(num) }, icon('close'));
   $('source').replaceChildren(el('header', {}, el('h3', { textContent: `出处 ${num}` }), close),
     el('p', { className: 'where', textContent: cite.location }),
-    el('p', { className: 'quote' }, el('mark', { textContent: cite.text.replace(/^#+\s*/gm, '') })));
+    el('p', { className: 'quote' }, el('mark', { textContent: cite.text.replace(/^```.*\n?/gm, '').replace(/^#+\s*/gm, '') })));
   $('source').scrollTop = 0;
 }
 

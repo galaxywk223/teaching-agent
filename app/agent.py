@@ -116,6 +116,8 @@ def normalize(text):
     text = re.sub(r"【(\d+(?:\s*[,，、]\s*\d+)*)】", r"[\1]", text)
     text = re.sub(r"\[(\d+(?:\s*[,，、]\s*\d+)+)\]",
                   lambda m: "".join(f"[{n}]" for n in re.findall(r"\d+", m[1])), text)
+    # 编号紧跟在代码块结束符后面会让代码块关不上，移到下一行。
+    text = re.sub(r"^([ \t]*```)[ \t]*((?:\[\d+\])+)", r"\1\n\n\2", text, flags=re.M)
     # 加粗内容以标点开头或结尾、又紧贴文字时，标准 Markdown 不认，补一个空格。
     parts = re.split(r"(```.*?```)", text, flags=re.S)
     parts[::2] = [re.sub(r"(\w?)\*\*([^*\n]+?)\*\*(\w?)", space_bold, part) for part in parts[::2]]
