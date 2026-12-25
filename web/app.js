@@ -1,5 +1,24 @@
 const $ = id => document.getElementById(id);
-const state = { status: null, books: [], book: null, picked: new Set(), history: [], thread: [], view: null, busy: null, cite: null };
+const state = { status: null, books: [], book: null, picked: new Set(), history: [], thread: [], view: null, busy: null, cite: null, skill: 'exam' };
+
+/* 文件夹：标签名、可直接点的示例需求、这类成果包含的部分 */
+const folders = {
+  exam: { name: '试卷', asks: ['第二章出 10 道单选，附解析', '出一份全书测验，5 道单选、3 道多选、2 道简答'], parts: [
+    ['单选题', '四个选项，干扰项与正确项同属一类'], ['多选题', '两个及以上正确选项'], ['判断题', '对错数量大致相当'],
+    ['简答题', '按教材要点作答'], ['参考答案', '每题附答案、解析和教材出处，可单独导出学生卷']] },
+  lecture: { name: '讲义', asks: ['把第一章写成给初学者看的讲义', '用第一章和第二章的内容写一份导论讲义'], parts: [
+    ['学习目标与引入', '这一讲要学会什么，从哪里讲起'], ['各节讲解', '先给定义，再解释含义，配教材里的例子'], ['小结与思考题', '只问本讲讲过的内容']] },
+  'lesson-plan': { name: '教案', asks: ['为第一章写一课时的教案', '为第二章写两课时的教案，安排一次小组讨论'], parts: [
+    ['教学目标', '分知识、能力、素养三方面，写成可以检查的行为'], ['教学重点与难点', '说明重点、难点和处理办法'], ['教学准备与方法', '课前准备和采用的教学方法'],
+    ['教学过程', '表格列出环节、时间、教师活动、学生活动和设计意图'], ['板书设计', '用层级列表排出板书'], ['作业与课后反思', '布置作业，反思留给教师填写']] },
+  'key-points': { name: '知识点', asks: ['整理全书的重点概念', '列出第三章容易混淆的内容'], parts: [
+    ['核心概念', '表格列出名称、含义和重要程度'], ['重要方法与过程', '每条不超过两句话'], ['易混淆内容对比', '相近的概念放在一张表里比较']] },
+  reorganize: { name: '重排教材', asks: ['把全书按由易到难重新组织', '把前两章改成问题驱动的顺序'], parts: [
+    ['新的各节', '按新主线合并不同章节的内容，不改变教材的定义和结论'], ['新旧对照表', '每一节对应教材原来的哪一章']] },
+  qa: { name: '问答', asks: ['第二章主要讲了什么？', '第一章有哪些重要概念？'], parts: [
+    ['结论', '先直接回答问题'], ['解释', '每个关键说法都标出教材出处'], ['没有讲到时', '教材里找不到就直接说明，不自行补充']] },
+};
+const label = name => folders[name]?.name ?? state.status?.skills.find(s => s.name === name)?.title ?? '成果';
 
 function el(tag, props = {}, ...children) {
   const node = Object.assign(document.createElement(tag), props);
@@ -31,7 +50,7 @@ async function api(path, options) {
 const get = async path => (await api(path)).json();
 const go = tab => {
   document.body.dataset.tab = tab;
-  document.querySelectorAll('.tabs button').forEach(b => b.toggleAttribute('aria-current', b.dataset.go === tab));
+  document.querySelectorAll('.switch button').forEach(b => b.setAttribute('aria-pressed', b.dataset.go === tab));
 };
 
 /* 删除需要点两次，避免误删 */
@@ -55,6 +74,7 @@ function note(text, bad = false) {
   $('shelf-note').textContent = text;
   $('shelf-note').hidden = !text;
   $('shelf-note').classList.toggle('bad', bad);
+  if (text && !$('draft').open) $('shelf').showPopover();
 }
 async function loadBooks(select) {
   state.books = await get('/api/books');
@@ -69,11 +89,8 @@ function chooseBook(book) {
   if (book.id === state.book?.id) return;
   state.book = book;
   state.picked.clear();
-  state.thread = state.busy ? state.thread : [];
-  if (!state.busy) state.view = null;
   renderBooks();
-  renderThread();
-  renderDesk();
+  if (!state.busy) openFolder(state.skill);
 }
 function renderBooks() {
   $('books').replaceChildren(...state.books.map(book => {
@@ -94,12 +111,13 @@ function renderBooks() {
     sample.onclick = () => addBook('/api/books/sample', { method: 'POST' }, '示例教材', sample);
     $('books').append(el('div', { className: 'empty-shelf' }, '支持 PDF、Word、Markdown 和 TXT。还没有教材时，可以先用示例试一试。', sample));
   }
+  $('book-name').textContent = state.book?.title ?? '添加教材';
   renderScope();
 }
 function renderScope() {
   const chapters = state.book?.chapters.filter(c => state.picked.has(c.id)) ?? [];
-  $('scope').textContent = !state.book ? '先在左侧添加教材'
-    : `《${state.book.title}》${chapters.length ? chapters.map(c => c.title).join('、') : '，范围由需求决定'}`;
+  $('scope').textContent = !state.book ? '先添加一本教材'
+    : chapters.length ? `范围：${chapters.map(c => c.title).join('、')}` : '范围：由需求决定，点此指定章节';
   $('scope').title = $('scope').textContent;
   $('send').disabled = !state.busy && (!state.book || state.status?.missing.length > 0);
 }
@@ -109,7 +127,9 @@ async function addBook(path, options, name, button) {
   try {
     const { id } = await (await api(path, options)).json();
     note('');
+    $('shelf').hidePopover();
     await loadBooks(id);
+    openFolder(state.skill);
   } catch (error) {
     note(error.message, true);
   }
@@ -233,6 +253,7 @@ async function saveDraft(button, title) {
     draft = null;
     $('draft').close();
     await loadBooks(id);
+    if (!state.busy) openFolder(state.skill);
   } catch (error) {
     draftError(error.message);
     button.textContent = '入库';
@@ -248,22 +269,27 @@ async function loadHistory() {
   const names = { failed: '失败', cancelled: '已停止', running: '进行中' };
   $('history').replaceChildren(...state.history.map(run => {
     const row = el('li', { className: `row${run.id === state.view?.id ? ' on' : ''}` },
-      el('button', { type: 'button', className: 'main', title: run.request, onclick: () => openRun(run.id) },
-        run.title || run.request, el('small', {}, [names[run.status], run.created_at.slice(5, 16), run.book_title].filter(Boolean).join('　'))));
+      el('button', { type: 'button', className: 'main', title: run.request, onclick: () => { $('past').hidePopover(); openRun(run.id); } },
+        el('span', { className: 'tag', textContent: run.skill ? label(run.skill) : '未分类' }), el('b', { textContent: run.title || run.request }), el('small', {}, [names[run.status], run.created_at.slice(5, 16), run.book_title].filter(Boolean).join('　'))));
+    row.querySelector('.tag').dataset.skill = run.skill;
     if (run.status !== 'running') row.append(deleteButton('这条记录', async () => {
       await api(`/api/runs/${run.id}`, { method: 'DELETE' });
       state.thread = state.thread.filter(t => t.id !== run.id);
-      if (state.view?.id === run.id) state.view = null;
-      renderThread(); renderDesk(); await loadHistory();
+      const open = state.view?.id === run.id;
+      await loadHistory();
+      if (open) await openFolder(state.skill); else renderThread();
     }));
     return row;
   }));
+  if (!state.history.length) $('history').append(el('li', { className: 'none', textContent: '生成过的成果会保存在这里。' }));
+  renderTabs();
 }
-async function openRun(id) {
+async function openRun(id, folder) {
   const known = state.thread.find(t => t.id === id);
   if (known) return show(known);
   try {
     const run = turnFrom(await get(`/api/runs/${id}`));
+    if (folder && folder !== state.skill) return;
     if (state.busy) state.thread.push(run); else state.thread = [run];
     const book = state.books.find(b => b.id === run.book_id);
     if (book && !state.busy && book.id !== state.book?.id) { state.book = book; state.picked.clear(); renderBooks(); }
@@ -271,30 +297,80 @@ async function openRun(id) {
   } catch (error) { note(error.message, true); }
 }
 function turnFrom(run) {
-  return { id: run.id, book_id: run.book_id, request: run.request, steps: run.steps, status: run.status, error: run.error,
+  return { id: run.id, skill: run.skill, book_id: run.book_id, request: run.request, steps: run.steps, status: run.status, error: run.error,
     kind: run.document?.kind, title: run.document?.title, text: run.document?.markdown ?? '', document_id: run.document?.id, citations: run.citations ?? [] };
 }
 function show(turn) {
   state.view = turn;
   state.cite = null;
+  if (turn?.skill) state.skill = turn.skill;
   renderThread();
   renderDesk();
-  $('papers').scrollTop = 0;
-  loadHistory();
-  if (turn.text) go('desk');
+  slideIn();
+  markHistory();
+  if (turn?.text) go('desk');
 }
+function markHistory() {
+  [...$('history').querySelectorAll('.row')].forEach((row, i) => row.classList.toggle('on', state.history[i].id === state.view?.id));
+}
+function slideIn() {
+  const box = $('papers');
+  box.scrollTop = 0;
+  box.classList.remove('enter');
+  void box.offsetWidth;
+  box.classList.add('enter');
+}
+/* 打开一只文件夹：有成果就显示最近一份，没有就说明能得到什么 */
+async function openFolder(name) {
+  state.skill = name;
+  renderTabs();
+  const live = state.thread.find(t => t.status === 'running' && t.skill === name);
+  const last = state.history.find(r => r.skill === name && r.status === 'done' && r.book_id === state.book?.id);
+  if (live) return show(live);
+  if (last) return openRun(last.id, name);
+  if (!state.busy) state.thread = [];
+  show(null);
+}
+function renderTabs() {
+  document.body.dataset.skill = state.skill;
+  const names = [...Object.keys(folders), ...(state.status?.skills ?? []).map(s => s.name).filter(n => !folders[n])];
+  if ($('tabs').children.length !== names.length) {
+    $('tabs').replaceChildren(...names.map(name => {
+      const tab = el('button', { type: 'button', role: 'tab', id: `tab-${name}`, onclick: () => openFolder(name) });
+      tab.dataset.skill = name;
+      tab.setAttribute('aria-controls', 'folder');
+      return tab;
+    }));
+  }
+  for (const tab of $('tabs').children) {
+    const on = tab.dataset.skill === state.skill;
+    const count = state.history.filter(r => r.skill === tab.dataset.skill && r.status === 'done' && r.book_id === state.book?.id).length;
+    tab.setAttribute('aria-selected', on);
+    tab.tabIndex = on ? 0 : -1;
+    tab.replaceChildren(label(tab.dataset.skill), ...(count ? [el('small', { textContent: count, title: `已有 ${count} 份` })] : []));
+  }
+  $('folder').setAttribute('aria-labelledby', `tab-${state.skill}`);
+}
+$('tabs').onkeydown = event => {
+  const move = { ArrowRight: 1, ArrowLeft: -1 }[event.key];
+  if (!move) return;
+  const tabs = [...$('tabs').children];
+  const next = tabs[(tabs.indexOf(document.activeElement) + move + tabs.length) % tabs.length];
+  next.focus();
+  next.click();
+};
 
 /* 对话 */
 function renderThread() {
   const thread = $('thread');
   const stick = thread.scrollHeight - thread.scrollTop - thread.clientHeight < 80;
   if (!state.thread.length) {
+    const skill = state.status?.skills.find(s => s.name === state.skill);
     thread.replaceChildren(el('div', { className: 'intro' },
       el('h2', { textContent: '想备哪一课？' }),
-      el('p', { textContent: '说出需求，成果会依据教材生成，并标出每处内容的来源。' }),
-      el('ul', {}, ...(state.status?.skills ?? []).map(skill => el('li', {}, el('button', {
-        type: 'button', onclick: () => { $('request').value = skill.example; $('request').focus(); },
-      }, el('b', { textContent: skill.title }), el('span', { textContent: skill.example })))))));
+      el('p', { textContent: '用一句话说明需求。成果依据教材生成，每处内容都标出来源。' }),
+      ...(skill && state.book ? [el('h3', { textContent: '可以这样说' }), ...(folders[state.skill]?.asks ?? [skill.example]).map(text =>
+        el('button', { type: 'button', className: 'example', onclick: () => fill(text) }, text))] : [])));
     return;
   }
   thread.replaceChildren(...state.thread.map(turn => {
@@ -306,6 +382,7 @@ function renderThread() {
     }));
     if (running && !turn.steps.length) steps.append(el('li', { className: 'now' }, el('div', { textContent: '正在理解需求' })));
     const node = el('article', { className: 'turn' }, el('p', { className: 'ask', textContent: turn.request }), steps);
+    if (turn.skill) node.dataset.skill = turn.skill;
     if (turn.status === 'failed') node.append(el('p', { className: 'fail', role: 'alert' }, icon('alert'), el('span', { textContent: turn.error })));
     if (turn.status === 'cancelled') node.append(el('p', { className: 'stopped', textContent: '已停止，未保存成果。' }));
     if (turn.status === 'done' || running && turn.text) node.append(el('button', {
@@ -314,6 +391,13 @@ function renderThread() {
     return node;
   }));
   if (stick) thread.scrollTop = thread.scrollHeight;
+}
+const useExample = () => fill(state.status.skills.find(s => s.name === state.skill).example);
+function fill(text) {
+  $('request').value = text;
+  document.body.classList.remove('wide');
+  go('chat');
+  $('request').focus();
 }
 function setBusy(controller) {
   state.busy = controller;
@@ -324,10 +408,11 @@ async function send() {
   const request = $('request').value.trim();
   if (!request || !state.book || $('send').disabled) return;
   const previous = state.thread.findLast(t => t.status === 'done' && t.book_id === state.book.id);
-  const turn = { book_id: state.book.id, request, steps: [], status: 'running', text: '', citations: [] };
+  const turn = { book_id: state.book.id, skill: $('skill').value || null, request, steps: [], status: 'running', text: '', citations: [] };
   state.thread.push(turn);
   state.view = turn;
   state.cite = null;
+  if (turn.skill) state.skill = turn.skill;
   $('request').value = '';
   const controller = new AbortController();
   setBusy(controller);
@@ -357,12 +442,16 @@ async function send() {
   setBusy(null);
   renderThread();
   if (turn === state.view) renderDesk();
-  loadHistory().catch(() => {});
+  loadHistory().then(markHistory).catch(() => {});
 }
 async function handle(turn, event) {
   if (event.type === 'start') { turn.id = event.run_id; loadHistory(); }
-  else if (event.type === 'skill') turn.kind = event.kind;
-  else if (event.type === 'step') { turn.steps.push(event); renderThread(); }
+  else if (event.type === 'skill') {
+    turn.kind = event.kind;
+    turn.skill = event.name;
+    if (turn === state.view) { state.skill = event.name; renderDesk(); slideIn(); }
+  }
+  else if (event.type === 'step') { turn.steps.push(event); renderThread(); if (turn === state.view) renderHead(); }
   else if (event.type === 'reset') { turn.text = ''; queueDesk(turn); }
   else if (event.type === 'text') { const first = !turn.text; turn.text += event.text; if (first) renderThread(); queueDesk(turn); }
   else if (event.type === 'error') { turn.status = 'failed'; turn.error = event.message; }
@@ -385,6 +474,13 @@ function queueDesk(turn) {
 function sheet(markdown, turn) {
   const paper = el('article', { className: `paper ${turn.kind ?? ''}` });
   paper.innerHTML = DOMPurify.sanitize(marked.parse(markdown, { gfm: true }), { FORBID_TAGS: ['img', 'style', 'form', 'input', 'button', 'iframe'], FORBID_ATTR: ['style', 'id', 'class'] });
+  const head = paper.querySelector('h1');
+  if (head) head.remove();
+  for (const table of paper.querySelectorAll('table')) {
+    const box = el('div', { className: 'table', tabIndex: 0, role: 'group', ariaLabel: '表格' });
+    table.replaceWith(box);
+    box.append(table);
+  }
   const walker = document.createTreeWalker(paper, NodeFilter.SHOW_TEXT);
   const texts = [];
   while (walker.nextNode()) if (!walker.currentNode.parentElement.closest('pre, code') && /\[\d+\]/.test(walker.currentNode.data)) texts.push(walker.currentNode);
@@ -398,55 +494,146 @@ function sheet(markdown, turn) {
     button.onclick = () => openCite(num);
     return button;
   }));
+  /* 编号后面的标点不单独换到下一行 */
+  for (const cite of paper.querySelectorAll('.cite')) {
+    const mark = cite.nextSibling?.nodeType === 3 && /^[，。；：、！？）」』,.;:)]+/.exec(cite.nextSibling.data)?.[0];
+    if (!mark) continue;
+    cite.nextSibling.data = cite.nextSibling.data.slice(mark.length);
+    const pair = el('span', { className: 'pair' });
+    cite.replaceWith(pair);
+    pair.append(cite, mark);
+  }
   return paper;
+}
+/* 试卷正文不含出处（学生卷要干净），预览时把答案里的编号标到对应题目后面 */
+function markQuestions(paper, key) {
+  const numberOf = node => node.tagName === 'P' && /^(\d+)\.$/.exec(node.firstElementChild?.tagName === 'STRONG' ? node.firstElementChild.textContent.trim() : '')?.[1];
+  const found = {};
+  let now = null;
+  for (const node of key.children) {
+    if (/^H\d$/.test(node.tagName)) now = null;
+    now = numberOf(node) || now;
+    if (now) (found[now] ??= new Set(), node.querySelectorAll('button.cite').forEach(b => found[now].add(Number(b.dataset.num))));
+  }
+  for (const node of paper.children) for (const num of found[numberOf(node)] ?? []) {
+    const from = key.querySelector(`.cite[data-num="${num}"]`);
+    const chip = from.cloneNode(true);
+    chip.onclick = () => openCite(num);
+    node.append(chip);
+  }
+}
+function renderHead() {
+  const turn = state.view;
+  const running = turn?.status === 'running';
+  $('doc-title').textContent = running ? `正在生成${turn.skill ? label(turn.skill) : ''}` : turn?.status === 'done' ? turn.title : label(state.skill);
+  $('doc-now').textContent = running ? turn.steps.at(-1)?.title ?? '正在理解需求' : '';
 }
 function renderDesk() {
   const turn = state.view;
-  const ready = turn?.status === 'done';
-  $('desk-bar').hidden = !ready;
-  $('source').hidden = true;
-  if (ready) {
-    $('doc-title').textContent = turn.title;
-    const link = (label, query = '') => el('a', { href: `/api/documents/${turn.document_id}/export${query}`, download: '' }, icon('down'), label);
-    $('exports').replaceChildren(...(turn.kind === 'exam' ? [link('学生卷 Word', '?answers=false'), link('含答案 Word')] : [link('导出 Word')]));
-  }
-  if (!turn || !turn.text && turn.status !== 'running') {
-    $('papers').replaceChildren(el('div', { className: 'blank' }, el('b', { textContent: '成果会显示在这里' }), '点击黄色编号，可以查看对应的教材原文'));
-  } else if (!turn.text) {
-    $('papers').replaceChildren(el('div', { className: 'paper skeleton', ariaLabel: '正在准备' }, ...Array.from({ length: 9 }, () => el('i'))));
-  } else {
+  const done = turn?.status === 'done';
+  renderTabs();
+  renderHead();
+  const link = (text, query = '') => el('a', { className: 'export', href: `/api/documents/${turn.document_id}/export${query}`, download: '' }, icon('down'), text);
+  const wide = document.body.classList.contains('wide');
+  $('exports').replaceChildren(
+    el('button', { type: 'button', className: 'ghost widen', onclick: () => { document.body.classList.toggle('wide'); renderDesk(); } }, icon('wide'), wide ? '显示需求' : '只看成果'),
+    ...(done && turn.citations.length ? [el('button', { type: 'button', className: 'ghost src-btn', onclick: () => $('folder').classList.contains('show-src') ? closeSources() : $('folder').classList.add('show-src') }, `出处 ${turn.citations.length}`)] : []),
+    ...(!done ? [] : turn.kind === 'exam' ? [link('学生卷 Word', '?answers=false'), link('含答案 Word')] : [link('导出 Word')]));
+  if (turn?.text && (done || turn.status === 'running')) {
     const [body, key] = turn.kind === 'exam' ? turn.text.split('\n## 参考答案') : [turn.text];
-    $('papers').replaceChildren(sheet(body, turn), ...(key ? [sheet(`## 参考答案${key}`, turn)] : []));
-  }
+    const sheets = [sheet(body, turn), ...(key ? [sheet(`## 参考答案${key}`, turn)] : [])];
+    if (key) markQuestions(...sheets);
+    $('papers').replaceChildren(...sheets);
+  } else if (turn?.status === 'running') {
+    $('papers').replaceChildren(el('div', { className: 'paper skeleton', ariaLabel: '正在准备' }, ...Array.from({ length: 12 }, () => el('i'))));
+  } else $('papers').replaceChildren(guide(turn));
+  renderSources();
 }
-function openCite(num) {
-  const cite = state.view.citations.find(c => c.num === num);
-  const same = state.cite === num;
-  state.cite = same ? null : num;
+/* 没有成果时，白纸上写清这类成果包含什么 */
+function guide(turn) {
+  const skill = state.status?.skills.find(s => s.name === state.skill);
+  const failed = turn?.status === 'failed' ? '这次没有生成成功' : turn?.status === 'cancelled' ? '这次生成已停止' : '';
+  const paper = el('div', { className: 'paper guide' }, el('h2', { textContent: failed || `生成一份${label(state.skill)}` }),
+    el('p', { textContent: failed ? `${turn.status === 'failed' ? '原因写在需求栏里。' : ''}没有保存成果，可以直接重发，也可以改一改再发。` : skill?.description ?? '' }));
+  if (!state.books.length) {
+    const sample = el('button', { type: 'button', className: 'send', textContent: '载入示例教材' });
+    sample.onclick = () => addBook('/api/books/sample', { method: 'POST' }, '示例教材', sample);
+    paper.append(el('p', { className: 'start' }, sample, '先有一本教材才能生成。可以上传自己的，也可以用示例试一试。'));
+  } else if (failed) paper.append(el('p', { className: 'start' }, el('button', { type: 'button', className: 'send', onclick: () => fill(turn.request) }, '填回这条需求'), turn.request));
+  else if (skill) paper.append(el('p', { className: 'start' }, el('button', { type: 'button', className: 'send', onclick: useExample }, '填入示例需求'), skill.example));
+  const parts = folders[state.skill]?.parts ?? [];
+  if (parts.length) paper.append(el('h3', { textContent: '会包含这些部分' }), el('dl', { className: 'parts' }, ...parts.flatMap(([name, what]) => [el('dt', { textContent: name }), el('dd', { textContent: what })])));
+  return paper;
+}
+function renderSources() {
+  const turn = state.view;
+  const list = turn?.status === 'done' ? turn.citations : [];
+  $('folder').classList.remove('show-src');
+  $('folder').classList.toggle('no-src', !list.length);
+  $('sources').replaceChildren(
+    el('div', { className: 'src-head' }, el('h3', { textContent: `教材出处${list.length ? ` ${list.length} 处` : ''}` }),
+      el('button', { type: 'button', className: 'ghost src-close', ariaLabel: '收起出处', onclick: closeSources }, icon('close'))),
+    el('ol', {}, ...list.map(cite => {
+      const text = cite.text.replace(/^```.*\n?/gm, '').replace(/^#+\s*/gm, '').replace(/\*\*/g, '').replace(/\n\s*\n/g, '\n').trim();
+      const place = cite.location.replace(`《${state.books.find(b => b.id === turn.book_id)?.title}》`, '').replace(/第 (\d+) 页/, '第\u00a0$1\u00a0页');
+      const first = text.split('\n', 1)[0];
+      const item = el('li', {}, el('button', { type: 'button', onclick: () => openCite(cite.num, true) },
+        el('span', { className: 'num', textContent: cite.num }), el('b', { textContent: place })),
+        el('p', { className: 'quote' }, first && place.includes(first) && text !== first ? text.slice(first.length).trim() : text));
+      item.dataset.num = cite.num;
+      item.firstChild.setAttribute('aria-expanded', false);
+      return item;
+    })));
+  $('sources').scrollTop = 0;
+}
+function closeSources() {
+  if (state.cite != null) openCite(state.cite);
+  $('folder').classList.remove('show-src');
+}
+function openCite(num, fromList = false) {
+  state.cite = state.cite === num ? null : num;
   document.querySelectorAll('.cite').forEach(b => b.classList.toggle('on', Number(b.dataset.num) === state.cite));
-  $('source').hidden = same;
-  if (same) return;
-  const close = el('button', { type: 'button', ariaLabel: '关闭出处', onclick: () => openCite(num) }, icon('close'));
-  $('source').replaceChildren(el('header', {}, el('h3', { textContent: `出处 ${num}` }), close),
-    el('p', { className: 'where', textContent: cite.location }),
-    el('p', { className: 'quote' }, el('mark', { textContent: cite.text.replace(/^```.*\n?/gm, '').replace(/^#+\s*/gm, '') })));
-  $('source').scrollTop = 0;
+  for (const item of $('sources').querySelectorAll('li')) {
+    const on = Number(item.dataset.num) === state.cite;
+    item.classList.toggle('on', on);
+    item.firstChild.setAttribute('aria-expanded', on);
+  }
+  if (state.cite == null) return;
+  const behavior = matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth';
+  if (fromList) $('papers').querySelector(`.cite[data-num="${num}"]`)?.scrollIntoView({ behavior, block: 'center' });
+  else {
+    $('folder').classList.add('show-src');
+    $('sources').querySelector('.on').scrollIntoView({ behavior, block: 'start' });
+  }
 }
 
 $('fresh').onclick = () => {
   state.thread = state.thread.filter(t => t.status === 'running');
   state.view = state.thread[0] ?? null;
-  renderThread(); renderDesk(); loadHistory(); go('chat');
+  document.body.classList.remove('wide');
+  show(state.view); go('chat');
   $('request').focus();
 };
 $('composer').onsubmit = event => { event.preventDefault(); state.busy ? state.busy.abort() : send(); };
 $('request').onkeydown = event => {
   if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) { event.preventDefault(); if (!state.busy) send(); }
 };
-document.onkeydown = event => { if (event.key === 'Escape' && state.cite) openCite(state.cite); };
-document.querySelectorAll('.tabs button').forEach(b => { b.onclick = () => go(b.dataset.go); });
+document.onkeydown = event => { if (event.key === 'Escape' && state.cite != null && !$('draft').open) closeSources(); };
+document.querySelectorAll('.switch button').forEach(b => { b.onclick = () => go(b.dataset.go); });
 
-go('chat');
+/* 弹出面板贴着各自的按钮 */
+for (const [pop, button] of [['shelf', 'book-btn'], ['past', 'past-btn']]) {
+  $(pop).addEventListener('beforetoggle', event => {
+    if (event.newState !== 'open') return;
+    const box = $(button).getBoundingClientRect();
+    const width = Math.min(400, innerWidth - 24);
+    $(pop).style.width = `${width}px`;
+    $(pop).style.left = `${Math.max(12, Math.min(box.left, innerWidth - width - 12))}px`;
+    $(pop).style.top = `${box.bottom + 8}px`;
+  });
+}
+
+go('desk');
 renderDesk();
 try {
   state.status = await get('/api/status');
@@ -457,6 +644,9 @@ try {
     $('notice').hidden = false;
   }
   await Promise.all([loadBooks(), loadHistory()]);
+  const ready = state.history.filter(r => r.status === 'done' && r.book_id === state.book?.id);
+  const last = ready.find(r => r.skill !== 'qa') ?? ready[0];
+  await openFolder(last?.skill ?? 'exam');
 } catch (error) {
   $('notice').textContent = error.message;
   $('notice').hidden = false;

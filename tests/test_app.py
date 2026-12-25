@@ -1,5 +1,8 @@
 import io
 import json
+import os
+import subprocess
+import sys
 import time
 
 import pytest
@@ -68,6 +71,20 @@ def run(client, book, request, **extra):
 
 def test_sample_chapters(book):
     assert [c["title"][:3] for c in book["chapters"]] == ["第一章", "第二章", "第三章", "第四章", "第五章"]
+
+
+def test_search_after_restart(tmp_path):
+    """先后两个进程：第一个入库，第二个检索。同一进程内重连测不出集合未加载的问题。"""
+    def run(code):
+        done = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, encoding="utf-8",
+                              env={**os.environ, "DATA_DIR": str(tmp_path), "PYTHONUTF8": "1"})
+        assert done.returncode == 0, done.stderr[-500:]
+        return done.stdout.split()[-1]
+
+    book_id = run("from fastapi.testclient import TestClient\nfrom app import main\n"
+                  "with TestClient(main.app, base_url='http://127.0.0.1') as c:\n"
+                  "    print(c.post('/api/books/sample').json()['id'])")
+    assert int(run(f"from app import vectors\nprint(len(vectors.search({book_id}, '需求分析')))\nvectors.close()")) > 0
 
 
 def test_chapters_skip_toc_and_page_headers():

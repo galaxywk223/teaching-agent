@@ -28,6 +28,8 @@ def client():
         except Exception as exc:
             raise AgentError(f"连不上向量库 {config.MILVUS_URI}：如果用的是 Docker 版 Milvus，请先启动它；"
                              "如果是默认的本地文件，请确认没有同时打开两个本程序。") from exc
+        if _client.has_collection(collection()):
+            _client.load_collection(collection())      # 重新打开后要先加载才能检索
     return _client
 
 
